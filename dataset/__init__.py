@@ -6,9 +6,9 @@ import torchvision.transforms as T
 
 DATASET_INFOS = {
     'mvtec': [
-        ['bottle', 'cable', 'capsule', 'carpet', 'grid', 'hazelnut', 'leather', 'metal_nut', 'pill', 'screw', 'tile','toothbrush', 'transistor', 'wood', 'zipper'], 
-        ['bottle', 'cable', 'capsule', 'hazelnut', 'metal_nut', 'pill', 'screw', 'toothbrush', 'transistor', 'zipper'], 
-        ['carpet', 'grid', 'leather', 'tile', 'wood']
+        ['vial'],
+        ['vial'],
+        []
     ],  # all, obj, texture
     'mvtec_3d': [
         ["bagel", "cable_gland", "carrot", "cookie", "dowel", "foam", "peach", "potato", "rope", "tire"], 
