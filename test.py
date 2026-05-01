@@ -34,10 +34,13 @@ def get_args_parser():
     parser.add_argument("-rs", "--region-sizes", type=int, nargs="+", help="local retrieval region size", default=[3, 1])
     parser.add_argument("-pm", "--pretrained-model", type=str, default='DenseNet', choices=list(MODEL_INFOS.keys()), help="pretrained model")
     parser.add_argument("--checkpoints", type=str, nargs="+", default=None, help="checkpoints")
+    parser.add_argument("--save-maps", action="store_true", help="Save anomaly heatmaps during test")
+    parser.add_argument("--save-scores", action="store_true", help="Save per-image anomaly scores as CSV")
+    parser.add_argument("--save-dir", type=str, default="./saved_results", help="Directory to save results")
     return parser
 
 @torch.no_grad()
-def test(model: CPR, train_fns, test_fns, retrieval_result, foreground_result, resize, region_sizes, root_dir, knn, T):
+def test(model: CPR, train_fns, test_fns, retrieval_result, foreground_result, resize, region_sizes, root_dir, knn, T, save_maps=False, save_scores=False, save_dir=None, category=None):
     model.eval()
     train_local_features = [torch.zeros((len(train_fns), out_channels, *shape[2:]), device='cuda') for shape, out_channels in zip(model.backbone.shapes, model.lrb.out_channels_list)]
     train_foreground_weights = []
@@ -108,12 +111,81 @@ def test(model: CPR, train_fns, test_fns, retrieval_result, foreground_result, r
         preds['i'].append(det_score)
         preds['p'].append(score_g)
     gts = torch.from_numpy(np.stack(gts)).cuda()
-    return {
+    metrics = {
         'pro': compute_pro_torch(gts, torch.stack(preds['p'])),
         'ap': compute_ap_torch(gts, torch.stack(preds['p'])),
         'pixel-auc': compute_pixel_auc_torch(gts, torch.stack(preds['p'])),
         'image-auc': compute_image_auc_torch(torch.tensor(i_gts).long().cuda(), torch.stack(preds['i'])),
     }
+
+    if save_dir and (save_maps or save_scores):
+        import csv
+        from matplotlib import pyplot as plt
+        from sklearn.metrics import precision_recall_curve
+
+        all_scores = [s.item() for s in preds['i']]
+        all_labels = i_gts
+
+        # Save heatmaps
+        if save_maps:
+            for idx, image_fn in enumerate(test_fns):
+                k = os.path.relpath(image_fn, root_dir)
+                image_name = os.path.basename(k)[:-4]
+                anomaly_name = os.path.dirname(k).rsplit('/', 1)[-1]
+                out_dir = os.path.join(save_dir, 'heatmaps', category, anomaly_name)
+                os.makedirs(out_dir, exist_ok=True)
+
+                amap = preds['p'][idx].cpu().numpy()
+                amap_norm = (amap - amap.min()) / (amap.max() - amap.min() + 1e-8)
+
+                amap_uint8 = (amap_norm * 255).astype(np.uint8)
+                _, binary_map = cv.threshold(amap_uint8, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+
+                input_img = cv.resize(cv.imread(image_fn), (resize, resize))
+                input_img = cv.cvtColor(input_img, cv.COLOR_BGR2RGB)
+                plt.imsave(os.path.join(out_dir, f'{image_name}_input.png'), input_img)
+                plt.imsave(os.path.join(out_dir, f'{image_name}_heatmap.png'), amap_norm, cmap='jet')
+                plt.imsave(os.path.join(out_dir, f'{image_name}_binary.png'), binary_map, cmap='gray')
+
+                amap_color = (plt.cm.jet(amap_norm)[:, :, :3] * 255).astype(np.uint8)
+                overlay = cv.addWeighted(input_img, 0.5, amap_color, 0.5, 0)
+                plt.imsave(os.path.join(out_dir, f'{image_name}_overlay.png'), overlay)
+
+                if i_gts[idx] == 1:
+                    gt_map = gts[idx].cpu().numpy()
+                    plt.imsave(os.path.join(out_dir, f'{image_name}_gt.png'), gt_map, cmap='gray')
+                plt.close('all')
+            print(f'  Heatmaps saved to {save_dir}/heatmaps/{category}/')
+
+        # Save scores CSV
+        if save_scores:
+            # Find best threshold
+            precs, recs, thrs = precision_recall_curve(all_labels, all_scores)
+            f1s = 2 * precs * recs / (precs + recs + 1e-7)
+            best_thr = thrs[np.argmax(f1s[:-1])]
+
+            scores_dir = os.path.join(save_dir, 'scores')
+            os.makedirs(scores_dir, exist_ok=True)
+            csv_path = os.path.join(scores_dir, f'{category}_scores.csv')
+            with open(csv_path, 'w', newline='') as f:
+                f.write(f"# Metrics: {', '.join(f'{k}={v:.4f}' for k, v in metrics.items())}\n")
+                writer = csv.DictWriter(f, fieldnames=['filename', 'defect_type', 'anomaly_score', 'ground_truth', 'predicted'])
+                writer.writeheader()
+                for idx, image_fn in enumerate(test_fns):
+                    k = os.path.relpath(image_fn, root_dir)
+                    image_name = os.path.basename(k)
+                    anomaly_name = os.path.dirname(k).rsplit('/', 1)[-1]
+                    score = all_scores[idx]
+                    writer.writerow({
+                        'filename': image_name,
+                        'defect_type': anomaly_name,
+                        'anomaly_score': score,
+                        'ground_truth': 'anomaly' if all_labels[idx] == 1 else 'normal',
+                        'predicted': 'anomaly' if score >= best_thr else 'normal',
+                    })
+            print(f'  Scores saved to {csv_path}')
+
+    return metrics
 
 def main(args):
     all_categories, object_categories, texture_categories = DATASET_INFOS[args.dataset_name]
@@ -138,7 +210,7 @@ def main(args):
             for fn in train_fns + test_fns:
                 k = os.path.relpath(fn, root_dir)
                 foreground_result[k] = os.path.join(args.foreground_dir, sub_category, os.path.dirname(k), 'f_' + os.path.splitext(os.path.basename(k))[0] + '.npy')
-        ret = test(model, train_fns, test_fns, retrieval_result, foreground_result, args.resize, args.region_sizes, root_dir, args.k_nearest, args.T)
+        ret = test(model, train_fns, test_fns, retrieval_result, foreground_result, args.resize, args.region_sizes, root_dir, args.k_nearest, args.T, save_maps=args.save_maps, save_scores=args.save_scores, save_dir=args.save_dir, category=sub_category)
         print(f'================={sub_category}=================')
         print(ret)
 
