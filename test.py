@@ -7,6 +7,7 @@ import json
 import os
 import torch
 
+from scipy import stats
 from torchvision.transforms.functional import gaussian_blur
 from tqdm import tqdm
 import cv2 as cv
@@ -37,10 +38,11 @@ def get_args_parser():
     parser.add_argument("--save-maps", action="store_true", help="Save anomaly heatmaps during test")
     parser.add_argument("--save-scores", action="store_true", help="Save per-image anomaly scores as CSV")
     parser.add_argument("--save-dir", type=str, default="./saved_results", help="Directory to save results")
+    parser.add_argument("--bh-fdr", type=float, default=None, help="FDR rate for Benjamini-Hochberg thresholding (e.g. 0.05)")
     return parser
 
 @torch.no_grad()
-def test(model: CPR, train_fns, test_fns, retrieval_result, foreground_result, resize, region_sizes, root_dir, knn, T, save_maps=False, save_scores=False, save_dir=None, category=None):
+def test(model: CPR, train_fns, test_fns, retrieval_result, foreground_result, resize, region_sizes, root_dir, knn, T, save_maps=False, save_scores=False, save_dir=None, category=None, bh_fdr=None):
     model.eval()
     train_local_features = [torch.zeros((len(train_fns), out_channels, *shape[2:]), device='cuda') for shape, out_channels in zip(model.backbone.shapes, model.lrb.out_channels_list)]
     train_foreground_weights = []
@@ -57,7 +59,40 @@ def test(model: CPR, train_fns, test_fns, retrieval_result, foreground_result, r
         k2id[k] = idx
     if train_foreground_weights:
         train_foreground_weights = torch.stack(train_foreground_weights)
-    
+
+    # Build null distribution from training images for BH thresholding
+    null_mean, null_std = None, None
+    if bh_fdr is not None:
+        null_scores = []
+        for idx, image_fn in enumerate(tqdm(train_fns, desc='build null distribution', leave=False)):
+            k = os.path.relpath(image_fn, root_dir)
+            if k not in retrieval_result:
+                continue
+            retrieval_idxs = [k2id[rk] for rk in retrieval_result[k][:knn] if rk in k2id]
+            if not retrieval_idxs:
+                continue
+            features_list_i = [train_local_features[s][idx:idx+1] for s in range(len(region_sizes))]
+            retrieval_features_list_i = [train_local_features[s][retrieval_idxs] for s in range(len(region_sizes))]
+            train_scores = []
+            for features, retrieval_features, region_size in zip(features_list_i, retrieval_features_list_i, region_sizes):
+                unfold = nn.Unfold(kernel_size=region_size, padding=region_size // 2)
+                region_features = unfold(retrieval_features).reshape(retrieval_features.shape[0], retrieval_features.shape[1], -1, retrieval_features.shape[2], retrieval_features.shape[3])
+                dist = (1 - (features[:, :, None] * region_features).sum(1))
+                dist = dist / (unfold(torch.ones(1, 1, retrieval_features.shape[2], retrieval_features.shape[3], device=retrieval_features.device)).reshape(1, -1, retrieval_features.shape[2], retrieval_features.shape[3]) + 1e-8)
+                score = dist.min(1)[0].min(0)[0]
+                score = F.interpolate(score[None, None], size=(features_list_i[0].shape[2], features_list_i[0].shape[3]), mode="bilinear", align_corners=False)[0, 0]
+                train_scores.append(score)
+            score = torch.stack(train_scores).sum(0)
+            score_g = gaussian_blur(score[None], (33, 33), 4)[0]
+            null_scores.append(score_g.flatten().cpu().numpy())
+        null_scores = np.concatenate(null_scores)
+        null_mean = null_scores.mean()
+        null_std = null_scores.std()
+        print(f'  Null distribution: mean={null_mean:.6f}, std={null_std:.6f}, n={len(null_scores)}')
+        if save_dir:
+            os.makedirs(save_dir, exist_ok=True)
+            np.save(os.path.join(save_dir, f'{category}_null_scores.npy'), null_scores)
+
     gts = []
     i_gts = []
     preds = defaultdict(list)
@@ -145,7 +180,29 @@ def test(model: CPR, train_fns, test_fns, retrieval_result, foreground_result, r
                 input_img = cv.cvtColor(input_img, cv.COLOR_BGR2RGB)
                 plt.imsave(os.path.join(out_dir, f'{image_name}_input.png'), input_img)
                 plt.imsave(os.path.join(out_dir, f'{image_name}_heatmap.png'), amap_norm, cmap='jet')
+                np.save(os.path.join(out_dir, f'{image_name}_heatmap_raw.npy'), amap)
                 plt.imsave(os.path.join(out_dir, f'{image_name}_binary.png'), binary_map, cmap='gray')
+
+                # Benjamini-Hochberg binary map
+                if null_mean is not None:
+                    amap_raw = preds['p'][idx].cpu().numpy()
+                    p_values = 1 - stats.norm.cdf(amap_raw, loc=null_mean, scale=null_std)
+                    p_flat = p_values.flatten()
+                    m = len(p_flat)
+                    sorted_idx = np.argsort(p_flat)
+                    sorted_p = p_flat[sorted_idx]
+                    bh_threshold = np.zeros(m)
+                    for rank in range(m):
+                        bh_threshold[rank] = (rank + 1) / m * bh_fdr
+                    rejected = sorted_p <= bh_threshold
+                    # find largest k where p_(k) <= threshold
+                    if rejected.any():
+                        max_rejected = np.where(rejected)[0][-1]
+                        rejected[:max_rejected + 1] = True
+                    bh_map = np.zeros(m, dtype=np.uint8)
+                    bh_map[sorted_idx[rejected]] = 255
+                    bh_map = bh_map.reshape(amap_raw.shape)
+                    plt.imsave(os.path.join(out_dir, f'{image_name}_binary_bh.png'), bh_map, cmap='gray')
 
                 amap_color = (plt.cm.jet(amap_norm)[:, :, :3] * 255).astype(np.uint8)
                 overlay = cv.addWeighted(input_img, 0.5, amap_color, 0.5, 0)
@@ -210,7 +267,7 @@ def main(args):
             for fn in train_fns + test_fns:
                 k = os.path.relpath(fn, root_dir)
                 foreground_result[k] = os.path.join(args.foreground_dir, sub_category, os.path.dirname(k), 'f_' + os.path.splitext(os.path.basename(k))[0] + '.npy')
-        ret = test(model, train_fns, test_fns, retrieval_result, foreground_result, args.resize, args.region_sizes, root_dir, args.k_nearest, args.T, save_maps=args.save_maps, save_scores=args.save_scores, save_dir=args.save_dir, category=sub_category)
+        ret = test(model, train_fns, test_fns, retrieval_result, foreground_result, args.resize, args.region_sizes, root_dir, args.k_nearest, args.T, save_maps=args.save_maps, save_scores=args.save_scores, save_dir=args.save_dir, category=sub_category, bh_fdr=args.bh_fdr)
         print(f'================={sub_category}=================')
         print(ret)
 
