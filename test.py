@@ -332,15 +332,11 @@ def main(args):
             retrieval_result = json.load(f)
 
         if args.validation:
-            # Run on validation/good images
+            # Run on validation/good images (no foreground weighting needed)
             val_fns = sorted(glob(os.path.join(root_dir, 'validation/good/*')))
             if not val_fns:
                 print(f'  {sub_category}: no validation images found, skipping')
                 continue
-            if args.foreground_dir is not None and sub_category in object_categories:
-                for fn in train_fns + val_fns:
-                    k = os.path.relpath(fn, root_dir)
-                    foreground_result[k] = os.path.join(args.foreground_dir, sub_category, os.path.dirname(k), 'f_' + os.path.splitext(os.path.basename(k))[0] + '.npy')
             validate(model, train_fns, val_fns, retrieval_result, foreground_result, args.resize, args.region_sizes, root_dir, args.k_nearest, args.save_dir, sub_category)
         else:
             # Normal test
