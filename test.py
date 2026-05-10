@@ -39,6 +39,7 @@ def get_args_parser():
     parser.add_argument("--save-scores", action="store_true", help="Save per-image anomaly scores as CSV")
     parser.add_argument("--save-dir", type=str, default="./saved_results", help="Directory to save results")
     parser.add_argument("--bh-fdr", type=float, default=None, help="FDR rate for Benjamini-Hochberg thresholding (e.g. 0.05)")
+    parser.add_argument("--validation", action="store_true", help="Run on validation/good images and save heatmaps for EVT fitting")
     return parser
 
 @torch.no_grad()
@@ -244,6 +245,73 @@ def test(model: CPR, train_fns, test_fns, retrieval_result, foreground_result, r
 
     return metrics
 
+@torch.no_grad()
+def validate(model, train_fns, val_fns, retrieval_result, foreground_result, resize, region_sizes, root_dir, knn, save_dir, category):
+    """Run model on validation/good images and save heatmaps only (no metrics)."""
+    from matplotlib import pyplot as plt
+    model.eval()
+    train_local_features = [torch.zeros((len(train_fns), out_channels, *shape[2:]), device='cuda') for shape, out_channels in zip(model.backbone.shapes, model.lrb.out_channels_list)]
+    train_foreground_weights = []
+    k2id = {}
+    for idx, image_fn in enumerate(tqdm(train_fns, desc='extract train local features', leave=False)):
+        k = os.path.relpath(image_fn, root_dir)
+        image = read_image(image_fn, (resize, resize))
+        image_t = test_transform(image)
+        features_list, ori_features_list = model(image_t[None].cuda())
+        for i, features in enumerate(features_list):
+            train_local_features[i][idx:idx+1] = features / (torch.norm(features, p=2, dim=1, keepdim=True) + 1e-8)
+        if k in foreground_result:
+            train_foreground_weights.append(torch.from_numpy(cv.resize(np.load(foreground_result[k]).astype(float), (resize, resize))).cuda())
+        k2id[k] = idx
+    if train_foreground_weights:
+        train_foreground_weights = torch.stack(train_foreground_weights)
+
+    out_dir = os.path.join(save_dir, 'val_heatmaps', category, 'good')
+    os.makedirs(out_dir, exist_ok=True)
+    n_saved = 0
+
+    for image_fn in tqdm(val_fns, desc=f'validation maps: {category}', leave=False):
+        image = read_image(image_fn, (resize, resize))
+        image_t = test_transform(image)
+        k = os.path.relpath(image_fn, root_dir)
+        image_name = os.path.basename(k)[:-4]
+
+        features_list, ori_features_list = model(image_t[None].cuda())
+        features_list = [features / (torch.norm(features, p=2, dim=1, keepdim=True) + 1e-8) for features in features_list]
+
+        # Use retrieval result if available, otherwise use first K train images
+        if k in retrieval_result:
+            retrieval_idxs = [k2id[rk] for rk in retrieval_result[k][:knn] if rk in k2id]
+        else:
+            # Validation images may not have retrieval results — use closest train images
+            retrieval_idxs = list(range(min(knn, len(train_fns))))
+
+        retrieval_features_list = [train_local_features[i][retrieval_idxs] for i in range(len(features_list))]
+
+        scores = []
+        for features, retrieval_features, region_size in zip(features_list, retrieval_features_list, region_sizes):
+            unfold = nn.Unfold(kernel_size=region_size, padding=region_size // 2)
+            region_features = unfold(retrieval_features).reshape(retrieval_features.shape[0], retrieval_features.shape[1], -1, retrieval_features.shape[2], retrieval_features.shape[3])
+            dist = (1 - (features[:, :, None] * region_features).sum(1))
+            dist = dist / (unfold(torch.ones(1, 1, retrieval_features.shape[2], retrieval_features.shape[3], device=retrieval_features.device)).reshape(1, -1, retrieval_features.shape[2], retrieval_features.shape[3]) + 1e-8)
+            score = dist.min(1)[0].min(0)[0]
+            score = F.interpolate(score[None, None], size=(features_list[0].shape[2], features_list[0].shape[3]), mode="bilinear", align_corners=False)[0, 0]
+            scores.append(score)
+        score = torch.stack(scores).sum(0)
+        score = F.interpolate(score[None, None], size=(resize, resize), mode="bilinear", align_corners=False)[0, 0]
+        if k in foreground_result:
+            foreground_weight = torch.from_numpy(cv.resize(np.load(foreground_result[k]).astype(float), (resize, resize))).cuda()
+            foreground_weight = torch.cat([foreground_weight[None], train_foreground_weights[retrieval_idxs]]).max(0)[0]
+            score = score * foreground_weight
+        score_g = gaussian_blur(score[None], (33, 33), 4)[0]
+
+        amap = score_g.cpu().numpy()
+        np.save(os.path.join(out_dir, f'{image_name}_heatmap_raw.npy'), amap)
+        n_saved += 1
+
+    print(f'  {category}: {n_saved} validation heatmaps saved to {out_dir}')
+
+
 def main(args):
     all_categories, object_categories, texture_categories = DATASET_INFOS[args.dataset_name]
     sub_categories = DATASET_INFOS[args.dataset_name][0] if args.sub_categories is None else args.sub_categories
@@ -259,17 +327,31 @@ def main(args):
             model.load_state_dict(torch.load(checkpoint_fn), strict=False)
         root_dir = os.path.join('./data', args.dataset_name, sub_category)
         train_fns = sorted(glob(os.path.join(root_dir, 'train/*/*')))
-        test_fns = sorted(glob(os.path.join(root_dir, 'test/*/*')))
+        foreground_result = {}
         with open(os.path.join(args.retrieval_dir, sub_category, 'r_result.json'), 'r') as f:
             retrieval_result = json.load(f)
-        foreground_result = {}
-        if args.foreground_dir is not None and sub_category in object_categories:
-            for fn in train_fns + test_fns:
-                k = os.path.relpath(fn, root_dir)
-                foreground_result[k] = os.path.join(args.foreground_dir, sub_category, os.path.dirname(k), 'f_' + os.path.splitext(os.path.basename(k))[0] + '.npy')
-        ret = test(model, train_fns, test_fns, retrieval_result, foreground_result, args.resize, args.region_sizes, root_dir, args.k_nearest, args.T, save_maps=args.save_maps, save_scores=args.save_scores, save_dir=args.save_dir, category=sub_category, bh_fdr=args.bh_fdr)
-        print(f'================={sub_category}=================')
-        print(ret)
+
+        if args.validation:
+            # Run on validation/good images
+            val_fns = sorted(glob(os.path.join(root_dir, 'validation/good/*')))
+            if not val_fns:
+                print(f'  {sub_category}: no validation images found, skipping')
+                continue
+            if args.foreground_dir is not None and sub_category in object_categories:
+                for fn in train_fns + val_fns:
+                    k = os.path.relpath(fn, root_dir)
+                    foreground_result[k] = os.path.join(args.foreground_dir, sub_category, os.path.dirname(k), 'f_' + os.path.splitext(os.path.basename(k))[0] + '.npy')
+            validate(model, train_fns, val_fns, retrieval_result, foreground_result, args.resize, args.region_sizes, root_dir, args.k_nearest, args.save_dir, sub_category)
+        else:
+            # Normal test
+            test_fns = sorted(glob(os.path.join(root_dir, 'test/*/*')))
+            if args.foreground_dir is not None and sub_category in object_categories:
+                for fn in train_fns + test_fns:
+                    k = os.path.relpath(fn, root_dir)
+                    foreground_result[k] = os.path.join(args.foreground_dir, sub_category, os.path.dirname(k), 'f_' + os.path.splitext(os.path.basename(k))[0] + '.npy')
+            ret = test(model, train_fns, test_fns, retrieval_result, foreground_result, args.resize, args.region_sizes, root_dir, args.k_nearest, args.T, save_maps=args.save_maps, save_scores=args.save_scores, save_dir=args.save_dir, category=sub_category, bh_fdr=args.bh_fdr)
+            print(f'================={sub_category}=================')
+            print(ret)
 
 if __name__ == "__main__":
     parser = get_args_parser()
